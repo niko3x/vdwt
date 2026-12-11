@@ -154,6 +154,9 @@ MOTION OPTIONS:
                                     every third P-frame refines one stripe of the background)
     --no-mesh-trial                 --mesh auto without the trial encodes of the first frames
                                     (medium and up; they take about as long as 30 frames)
+    --no-wavelet-packets            never split the finest luma bands (a version 12 stream, for
+                                    decoders older than version 13; --realtime, --lossless and
+                                    --wavelet 53 never split them)
     --no-guide                      flat texture guide, skip the prediction DWT (static and
                                     low-motion content; up to 0.9 dB on detailed motion)
     --wavelet 97                    97 (lifted 9/7) or 53 (5/3; lossless always uses it)
@@ -161,7 +164,7 @@ MOTION OPTIONS:
 ";
 
 /// Options that take no value.
-const FLAGS: [&str; 16] = [
+const FLAGS: [&str; 17] = [
     "lossless",
     "no-parent",
     "no-ll-pred",
@@ -169,6 +172,7 @@ const FLAGS: [&str; 16] = [
     "global-only",
     "no-loop-filter",
     "no-refresh",
+    "no-wavelet-packets",
     "no-mesh-trial",
     "no-guide",
     "realtime",
@@ -812,6 +816,7 @@ struct CodecOptions {
     realtime: bool,
     loop_filter: bool,
     refresh: bool,
+    packets: bool,
     mesh_trial: bool,
     wavelet: Wavelet,
     no_guide: bool,
@@ -917,6 +922,7 @@ impl CodecOptions {
             realtime: args.flag("realtime"),
             loop_filter: !args.flag("no-loop-filter"),
             refresh: !args.flag("no-refresh"),
+            packets: !args.flag("no-wavelet-packets"),
             mesh_trial: !args.flag("no-mesh-trial"),
             no_guide: args.flag("no-guide"),
             wavelet: match args.string("wavelet").as_deref() {
@@ -1062,6 +1068,7 @@ impl CodecOptions {
         // moving content, so it is a per-sequence choice rather than a tier default.
         cfg.loop_filter = self.loop_filter;
         cfg.refresh = self.refresh;
+        cfg.packets = self.packets;
         cfg.guide = !self.no_guide;
         cfg.wavelet = self.wavelet;
         cfg

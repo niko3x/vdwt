@@ -10,6 +10,9 @@
 //! segment   := range-coded band data, concatenated in coding order; layout gives each length
 //! ```
 //!
+//! In a `packets` stream the layout's range stream starts with the frame's split choice
+//! (`codec::write_packet_choice`).
+//!
 //! Bands are coded coarse to fine: the LL bands of Y, U, V, then each finer resolution's HL,
 //! LH, HH bands per component (see [`crate::codec`]). In a P-frame the bands hold the residual
 //! after motion compensation.
@@ -25,6 +28,9 @@ pub const VERSION: u8 = 10;
 pub const VERSION_TEMPORAL: u8 = 11;
 /// Streams whose frames may code every band in one range stream (`joint_bands`).
 pub const VERSION_JOINT: u8 = 12;
+/// Streams whose frames may split their finest luma detail bands once or twice more
+/// (`packets`).
+pub const VERSION_PACKETS: u8 = 13;
 /// Largest accepted frame width or height.
 pub const MAX_DIMENSION: usize = 16384;
 
@@ -154,6 +160,10 @@ pub struct SequenceHeader {
     /// the section's first bit chooses it per frame. Separate segments cost a termination each
     /// plus the layout's lengths, about 5% of a 400-byte frame.
     pub joint_bands: bool,
+    /// Whether a frame may split each of its finest luma detail bands once or twice more by a
+    /// 2-D Haar step (wavelet packets, VERSION 13; §4.5): the band section's range stream then
+    /// starts with the frame's split choice. Needs `joint_bands` and the 9/7.
+    pub packets: bool,
 }
 
 impl SequenceHeader {
@@ -163,7 +173,9 @@ impl SequenceHeader {
 
     pub fn write(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&MAGIC);
-        out.push(if self.joint_bands {
+        out.push(if self.packets {
+            VERSION_PACKETS
+        } else if self.joint_bands {
             VERSION_JOINT
         } else if self.temporal_motion {
             VERSION_TEMPORAL
@@ -188,7 +200,8 @@ impl SequenceHeader {
                 | (u8::from(self.band_contexts) << 3)
                 | (u8::from(self.temporal_mv) << 4)
                 | (u8::from(self.temporal_motion) << 5)
-                | (u8::from(self.joint_bands) << 6),
+                | (u8::from(self.joint_bands) << 6)
+                | (u8::from(self.packets) << 7),
         ]);
         out.extend_from_slice(&self.fps_num.to_le_bytes());
         out.extend_from_slice(&self.fps_den.to_le_bytes());
@@ -204,7 +217,10 @@ impl SequenceHeader {
             return Err(Error::InvalidData("not a VDWT stream"));
         }
         let version = r.u8()?;
-        if !matches!(version, 9 | 10 | VERSION_TEMPORAL | VERSION_JOINT) {
+        if !matches!(
+            version,
+            9 | 10 | VERSION_TEMPORAL | VERSION_JOINT | VERSION_PACKETS
+        ) {
             return Err(Error::Unsupported("stream version"));
         }
         let (width, height) = (usize::from(r.u16()?), usize::from(r.u16()?));
@@ -232,7 +248,9 @@ impl SequenceHeader {
             return Err(Error::InvalidData("motion grid spacing"));
         }
         let flags = r.u8()?;
-        let flag_mask = if version >= 12 {
+        let flag_mask = if version >= 13 {
+            0b11101111
+        } else if version >= 12 {
             0b1101111
         } else if version >= 11 {
             0b111111
@@ -251,6 +269,10 @@ impl SequenceHeader {
         let temporal_mv = version == 10 && flags & 0b10000 != 0;
         let temporal_motion = version >= 11 && flags & 0b100000 != 0;
         let joint_bands = version >= 12 && flags & 0b1000000 != 0;
+        let packets = version >= 13 && flags & 0b10000000 != 0;
+        if packets && !(joint_bands && wavelet == Wavelet::Lifted97) {
+            return Err(Error::InvalidData("sequence flags"));
+        }
         let (fps_num, fps_den) = (r.u32()?, r.u32()?);
         let mut weights = |levels: usize| {
             (0..1 + 3 * levels)
@@ -278,6 +300,7 @@ impl SequenceHeader {
             temporal_mv,
             temporal_motion,
             joint_bands,
+            packets,
         };
         Ok((header, r.position()))
     }
@@ -560,6 +583,7 @@ mod tests {
             temporal_mv: false,
             temporal_motion: false,
             joint_bands: true,
+            packets: false,
         }
     }
 
@@ -594,6 +618,36 @@ mod tests {
         let mut bad = buf.clone();
         bad[0] = b'X';
         assert!(SequenceHeader::parse(&bad).is_err());
+    }
+
+    #[test]
+    fn the_packet_flag_has_its_own_version_and_needs_the_joint_section_and_the_97() {
+        let with = SequenceHeader {
+            packets: true,
+            ..header()
+        };
+        let mut buf = Vec::new();
+        with.write(&mut buf);
+        assert_eq!(buf[4], VERSION_PACKETS);
+        assert_eq!(SequenceHeader::parse(&buf).unwrap().0, with);
+        // The flag in an older version's header is not a flag there.
+        let mut old = buf.clone();
+        old[4] = VERSION_JOINT;
+        assert!(SequenceHeader::parse(&old).is_err());
+        for broken in [
+            SequenceHeader {
+                joint_bands: false,
+                ..with.clone()
+            },
+            SequenceHeader {
+                wavelet: Wavelet::Reversible53,
+                ..with.clone()
+            },
+        ] {
+            let mut buf = Vec::new();
+            broken.write(&mut buf);
+            assert!(SequenceHeader::parse(&buf).is_err());
+        }
     }
 
     #[test]

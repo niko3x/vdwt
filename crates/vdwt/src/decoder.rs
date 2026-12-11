@@ -68,6 +68,14 @@ pub struct Decoder {
     global: GlobalMotion,
     /// Every plane's last loop-filter coefficients since the last intra frame.
     loop_coefs: [Coefs; 3],
+    /// The bands a frame may split (`codec::packet_slots`), and their depths in the frame
+    /// being decoded.
+    packet_slots: Vec<usize>,
+    packet_depth: Vec<u8>,
+    /// Every band's split depth in the frame being decoded.
+    slot_depth: Vec<u8>,
+    /// qp offset of the frame's split bands.
+    packet_qp_offset: u8,
     motion_coder: MotionCoder,
     /// B-frame motion contexts, per direction, carried on fixed-qp streams.
     b_tree: [TreeContexts; 2],
@@ -166,6 +174,10 @@ impl Decoder {
             field: MotionField::new(grid),
             global: GlobalMotion::default(),
             loop_coefs: Default::default(),
+            packet_depth: vec![0; codec::packet_slots(&seq, &slots).len()],
+            packet_slots: codec::packet_slots(&seq, &slots),
+            slot_depth: vec![0; slots.len()],
+            packet_qp_offset: 0,
             motion_coder: {
                 let mut m = MotionCoder::new(seq.continuous_cdfs);
                 m.set_temporal(seq.temporal_motion);
@@ -209,6 +221,7 @@ impl Decoder {
             self.seq.block_log2,
         );
         let has_child = &self.has_child;
+        let (slot_depth, qp_offset) = (&self.slot_depth, self.packet_qp_offset);
         // Planes must start at zero; most are already.
         for (v, dirty) in self.values.iter_mut().zip(&mut self.dirty) {
             if *dirty {
@@ -291,7 +304,10 @@ impl Decoder {
                     contexts[slot.coding_class(inter)].clone()
                 };
                 let guide = inter
-                    .then(|| codec::band_guide(slot, seq, header.qp, pred_coeffs[slot.comp]))
+                    .then(|| {
+                        let pred = pred_coeffs[slot.comp];
+                        codec::band_guide(slot, seq, header.qp, pred, (slot_depth[i], qp_offset))
+                    })
                     .flatten();
                 let mut guard = joint.map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
                 let mut own;
@@ -610,6 +626,7 @@ impl Decoder {
             let classes: Vec<usize> = self.slots.iter().map(|s| s.class).collect();
             let chunk = r.chunk()?;
             let mut dec = RangeDecoder::new(chunk);
+            self.packet_qp_offset = codec::read_packet_choice(&mut dec, &mut self.packet_depth)?;
             if dec.decode_bits(1) == 1 {
                 for present in decode_presence(&mut dec, &classes)? {
                     // A placeholder: the bands are read from `joint`.
@@ -665,6 +682,12 @@ impl Decoder {
         if self.seq.layout_coding && r.remaining() != 0 {
             return Err(Error::InvalidData("trailing frame data"));
         }
+        codec::slot_depths(
+            &self.packet_slots,
+            &self.packet_depth,
+            &mut self.slot_depth,
+            self.slots.len(),
+        );
         self.decode_bands(&header, &segments, joint.as_ref());
         watch.lap(&mut self.times, Stage::Entropy);
 
@@ -679,6 +702,7 @@ impl Decoder {
             std::mem::swap(&mut self.frame, &mut self.pred);
         }
         let (seq, slots, pool) = (&self.seq, &self.slots, &self.pool);
+        let (slot_depth, qp_offset) = (&self.slot_depth, self.packet_qp_offset);
         // Every band into its component's coefficients, one band per task. Its values are
         // cleared for the next frame on the way.
         {
@@ -704,7 +728,10 @@ impl Decoder {
             pool.for_each_mut(&mut items, |i, (values, rows, coeff_rows, map)| {
                 let (slot, r) = (&slots[i], slots[i].rect());
                 let deq = segments[i]
-                    .map(|_| Dequantizer::new(slot.step_q12(seq, header.qp), header.recon_offset));
+                    .map(|_| {
+                        let step = codec::split_step(slot, seq, header.qp, slot_depth[i], qp_offset);
+                        Dequantizer::new(step, header.recon_offset)
+                    });
                 map.reset(r.w, r.h, BAND_LOG2);
                 for y in 0..r.h {
                     // Only rows that received values can be nonzero, and only rows that were
@@ -737,6 +764,12 @@ impl Decoder {
             });
         }
         self.dirty.fill(false);
+        // Split bands back into the bands the transform inverts.
+        for (&i, &depth) in self.packet_slots.iter().zip(&self.packet_depth) {
+            let slot = &self.slots[i];
+            let coeffs = &mut self.comps[slot.comp].coeffs;
+            codec::packet_join(coeffs, slot.rect(), depth, &mut self.coeff_rows[i]);
+        }
         if self.seq.wavelet == Wavelet::Lifted97 {
             // The residual goes straight from the last level onto the prediction; the three
             // components run level by level together.

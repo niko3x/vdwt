@@ -216,6 +216,14 @@ pub struct EncoderConfig {
     /// stopped falling, every third P-frame codes only the still part of one stripe of the
     /// picture, which the frame's budget then buys at a much finer qp. Encoder-only.
     pub refresh: bool,
+    /// Wavelet packets (§4.5): each frame may split its finest luma detail bands once or twice
+    /// more, where that codes them better. A stream format feature (VERSION 13; without it the
+    /// stream is VERSION 12). Ignored (off) for lossless coding, the 5/3 and realtime mode.
+    pub packets: bool,
+    /// Let intra frames split their bands too. Off: on still scenes of sharp edges an intra
+    /// frame's splits stay in every frame predicted from it and cost 1–3% VMAF at fixed qp
+    /// (§4.5); the stream allows them either way.
+    pub packets_intra: bool,
     /// Derive inter bands' texture guide from the prediction's transform. Off (the realtime mode)
     /// uses a flat guide and skips the prediction DWT on both sides; a small bitrate cost.
     pub guide: bool,
@@ -258,6 +266,8 @@ impl EncoderConfig {
             mesh_log2: default_mesh_log2(width, height),
             loop_filter: true,
             refresh: true,
+            packets: true,
+            packets_intra: false,
             filter: None,
             prediction: None,
             mesh_refinement: true,
@@ -405,6 +415,9 @@ pub struct FrameStats {
     pub dropped_bands: usize,
     /// A refresh frame (§5.3): only the still part of one stripe was coded.
     pub refresh: bool,
+    /// Wavelet packets (§4.5): how often the frame split its finest luma HL, LH and HH bands
+    /// (0: not split; all 0 in a stream without them).
+    pub packets: [u8; 3],
     /// Nothing fitted the cap, so a Repeat frame was sent instead.
     pub repeated: bool,
     /// Not even a Repeat frame fitted the cap, so nothing was written: the receiver keeps showing
@@ -547,6 +560,14 @@ pub struct Encoder {
     loop_coefs: [Coefs; 3],
     /// The planes the loop filter chose in the last P-frame that fitted it.
     loop_chosen: [Option<Coefs>; 3],
+    /// The bands a frame may split (`codec::packet_slots`), and their depths in the frame
+    /// being coded (0: not split).
+    packet_slots: Vec<usize>,
+    packet_depth: Vec<u8>,
+    /// Every band's split depth in the frame being coded.
+    slot_depth: Vec<u8>,
+    /// qp offset of the frame's split bands (0 when none is split).
+    packet_qp_offset: u8,
     /// Frames since the last intra frame.
     since_intra: u32,
     /// The scene's display post-filter strength in 1/8 units; chosen at intra frames under
@@ -708,6 +729,10 @@ impl Encoder {
             temporal_mv: false,
             temporal_motion: cfg.temporal_motion,
             joint_bands: true,
+            packets: cfg.packets
+                && !cfg.lossless
+                && !cfg.realtime
+                && wavelet == Wavelet::Lifted97,
         };
         let slots = codec::band_slots(&seq);
         let comps = std::array::from_fn(|comp| {
@@ -774,6 +799,10 @@ impl Encoder {
             motion_segment: Vec::new(),
             loop_coefs: Default::default(),
             loop_chosen: [None; 3],
+            packet_depth: vec![0; codec::packet_slots(&seq, &slots).len()],
+            packet_slots: codec::packet_slots(&seq, &slots),
+            slot_depth: vec![0; slots.len()],
+            packet_qp_offset: 0,
             values: codec::band_planes(&slots),
             pyramids: Vec::with_capacity(slots.len()),
             nonzero_rows: slots.iter().map(|s| vec![false; s.sb.height]).collect(),
@@ -1163,6 +1192,21 @@ impl Encoder {
                 None => refreshing = false,
             }
         }
+        if refreshing {
+            // A refresh frame lays its stripe down for the frames after it, as an intra frame
+            // does the picture, and loses to a split the same way (§4.5).
+            self.no_split();
+        } else {
+            // The frame's own qp is not known yet: the split assumes the last frame's under
+            // rate control, else the qp its kind of frame gets.
+            let split_qp = match (&self.rate, inter) {
+                (Some(_), _) => self.last_qp,
+                (None, true) => self.cfg.qp.saturating_add_signed(self.cfg.inter_qp_offset),
+                (None, false) => self.cfg.qp.saturating_add_signed(self.cfg.intra_qp_offset),
+            };
+            self.split_bands(inter, split_qp, self.rounding);
+        }
+        watch.lap(&mut self.times, Stage::Transform);
         let plan = if self.rate.is_some() {
             self.build_histograms();
             self.rate.as_ref().map(|rc| {
@@ -1312,6 +1356,7 @@ impl Encoder {
             dropped_bands,
             repeated,
             refresh: refreshing,
+            packets: self.packet_stats(),
             ..FrameStats::default()
         };
         if repeated {
@@ -1427,6 +1472,69 @@ impl Encoder {
         watch.lap(&mut self.times, Stage::Quantize);
         stats.times = self.times;
         Ok(stats)
+    }
+
+    /// The frame's split depths, for its stats.
+    fn packet_stats(&self) -> [u8; 3] {
+        std::array::from_fn(|k| self.packet_depth.get(k).copied().unwrap_or(0))
+    }
+
+    /// A frame that splits none of its bands.
+    fn no_split(&mut self) {
+        self.packet_depth.fill(0);
+        self.slot_depth.fill(0);
+        self.packet_qp_offset = 0;
+    }
+
+    /// Wavelet packets (§4.5): chooses how often each of the frame's splittable bands is
+    /// split (by squared error plus λ times modelled bits, at `qp` and `rounding`, a split band
+    /// at its coarser step), and splits them in `self.comps`. An intra frame splits nothing
+    /// unless the configuration asks for it.
+    fn split_bands(&mut self, inter: bool, qp: u8, rounding: f64) {
+        self.no_split();
+        if self.packet_slots.is_empty() || !(inter || self.cfg.packets_intra) {
+            return;
+        }
+        // Under rate control the bits a marginal split frees go back into the frame's qp.
+        let margin = if self.rate.is_some() { 1.0 } else { PACKET_MARGIN };
+        let (seq, slots) = (&self.seq, &self.slots);
+        let luma = &self.comps[0].coeffs;
+        let mut bands: Vec<_> = self.packet_slots.iter().map(|&i| (i, None, 0u8)).collect();
+        self.pool.for_each_mut(&mut bands, |_, (i, band, depth)| {
+            let slot = &slots[*i];
+            if slot.rect().is_empty() {
+                return;
+            }
+            let b = codec::PacketBand::new(luma, slot.rect());
+            let beta = crate::ratectl::BitsModel::beta(slot.coding_class(inter));
+            let unsplit = slot.step_q12(seq, qp);
+            let cost = |d: u8| {
+                let step = codec::split_step(slot, seq, qp, d, PACKET_QP_OFFSET);
+                let (error, rate) = b.cost(step, rounding, d, beta);
+                // The error in the unsplit band's squared steps.
+                let scale = step as f64 / unsplit as f64;
+                error * scale * scale + PACKET_LAMBDA * rate
+            };
+            // A split has to win by the margin; ties between splits keep the shallower one.
+            *depth = (1..=codec::PACKET_MAX_DEPTH)
+                .map(|d| (d, cost(d)))
+                .fold((0, cost(0) * margin), |best, next| {
+                    if next.1 < best.1 { next } else { best }
+                })
+                .0;
+            *band = Some(b);
+        });
+        for (k, (i, band, depth)) in bands.into_iter().enumerate() {
+            if depth == 0 {
+                continue;
+            }
+            self.packet_depth[k] = depth;
+            self.slot_depth[i] = depth;
+            self.packet_qp_offset = PACKET_QP_OFFSET;
+            let r = self.slots[i].rect();
+            band.expect("a split band ran")
+                .write(&mut self.comps[0].coeffs, r, depth);
+        }
     }
 
     /// The forward transforms of the frame (intra) or of its residual from `self.pred` and of
@@ -2001,6 +2109,7 @@ impl Encoder {
         self.pred = pred;
         watch.lap(&mut self.times, Stage::Prediction);
         self.transform(frame, true);
+        self.split_bands(true, qp, self.cfg.inter_rounding);
         watch.lap(&mut self.times, Stage::Transform);
         if self.rate.is_some() {
             // What the anchor left of the link, within a few qp steps of the fixed offset.
@@ -2121,6 +2230,7 @@ impl Encoder {
             postfilter_strength: header.postfilter_strength,
             inter: true,
             bi: true,
+            packets: self.packet_stats(),
             motion: Some(MotionStats {
                 // The B extension and the motion sections.
                 bytes: payload.len() - header_len,
@@ -2479,8 +2589,9 @@ impl Encoder {
         let lengths: Vec<usize> = self.segments.iter().map(Vec::len).collect();
         let classes: Vec<usize> = self.slots.iter().map(|s| s.class).collect();
         if self.seq.joint_bands {
-            // Mode bit 0: separate segments follow.
+            // The split choice, then mode bit 0: separate segments follow.
             let mut enc = RangeEncoder::new();
+            codec::write_packet_choice(&mut enc, &self.packet_depth, self.packet_qp_offset);
             enc.encode_bits(1, 0);
             encode_layout_into(&mut enc, &lengths, &classes);
             enc.finish()
@@ -2489,7 +2600,8 @@ impl Encoder {
         }
     }
 
-    /// Every written band in one range stream (mode bit 1, then each band's presence, then the
+    /// Every written band in one range stream (the split choice of a `packets` stream, mode bit
+    /// 1, then each band's presence, then the
     /// present bands in coding order), from the same starting contexts as their segments, so
     /// the contexts each band leaves behind are the same.
     fn joint_bands(&self, header: &FrameHeader) -> Vec<u8> {
@@ -2497,6 +2609,7 @@ impl Encoder {
         let present: Vec<bool> = self.segments.iter().map(|s| !s.is_empty()).collect();
         let classes: Vec<usize> = self.slots.iter().map(|s| s.class).collect();
         let mut enc = RangeEncoder::new();
+        codec::write_packet_choice(&mut enc, &self.packet_depth, self.packet_qp_offset);
         enc.encode_bits(1, 1);
         encode_presence(&mut enc, &present, &classes);
         for (i, slot) in self.slots.iter().enumerate() {
@@ -2597,6 +2710,12 @@ impl Encoder {
         });
     }
 
+    /// Band `i`'s quantizer step in this frame at `qp` (coarser when the frame split it).
+    fn band_step(&self, i: usize, qp: u8) -> u64 {
+        let depth = self.slot_depth[i];
+        codec::split_step(&self.slots[i], &self.seq, qp, depth, self.packet_qp_offset)
+    }
+
     fn ll_predicted(&self, slot: &BandSlot) -> bool {
         slot.is_ll() && self.ll_prediction
     }
@@ -2605,7 +2724,7 @@ impl Encoder {
     /// are tiny (about 1,400 values at 720p in all), so they are quantized and predicted for real.
     fn band_estimate(&self, i: usize, qp: u8) -> (f64, f64) {
         let slot = &self.slots[i];
-        let step = slot.step_q12(&self.seq, qp);
+        let step = self.band_step(i, qp);
         if !self.ll_predicted(slot) {
             return self.histograms[i].estimate(step as f64 / 4096.0, self.rounding);
         }
@@ -2651,7 +2770,7 @@ impl Encoder {
     /// exactly for a predicted LL band.
     fn band_distortion(&self, i: usize, qp: u8, delta: f64) -> f64 {
         let slot = &self.slots[i];
-        let step = slot.step_q12(&self.seq, qp);
+        let step = self.band_step(i, qp);
         if !self.ll_predicted(slot) {
             return self.histograms[i].distortion(step as f64 / 4096.0, self.rounding, delta);
         }
@@ -2720,6 +2839,7 @@ impl Encoder {
     /// task, the largest first.
     fn quantize(&mut self, header: &FrameHeader) {
         let (seq, slots, rounding) = (&self.seq, &self.slots, self.rounding);
+        let (slot_depth, qp_offset) = (&self.slot_depth, self.packet_qp_offset);
         let isolated = if self.cfg.lossless {
             0
         } else {
@@ -2754,7 +2874,8 @@ impl Encoder {
         tasks.sort_by_key(|t| self.rank[t.i]);
         self.pool.for_each_mut(&mut tasks, |_, t| {
             let slot = &slots[t.i];
-            let quant = Quantizer::new(slot.step_q12(seq, header.qp), rounding);
+            let step = codec::split_step(slot, seq, header.qp, slot_depth[t.i], qp_offset);
+            let quant = Quantizer::new(step, rounding);
             let r = slot.rect();
             let (mut nonzero, mut bits) = (0, 0);
             // The band's nonzero 2×2 blocks (its pyramid's first level) and nonzero values per
@@ -2771,7 +2892,6 @@ impl Encoder {
                 }
             }
             if !slot.is_ll() && isolated > 0 && nonzero > 0 {
-                let step = slot.step_q12(seq, header.qp);
                 let zeroed = maps.zero_isolated(
                     t.values,
                     coeffs[slot.comp],
@@ -2807,7 +2927,11 @@ impl Encoder {
                         p
                     },
                     inter
-                        .then(|| codec::band_guide(slot, seq, header.qp, pred_coeffs[slot.comp]))
+                        .then(|| {
+                            let pred = pred_coeffs[slot.comp];
+                            let split = (slot_depth[t.i], qp_offset);
+                            codec::band_guide(slot, seq, header.qp, pred, split)
+                        })
                         .flatten(),
                 )
             };
@@ -3358,6 +3482,7 @@ impl Encoder {
             std::mem::swap(&mut self.recon, &mut self.pred);
         }
         let (seq, slots, segments, pool) = (&self.seq, &self.slots, &self.segments, &self.pool);
+        let (slot_depth, qp_offset) = (&self.slot_depth, self.packet_qp_offset);
         let pyramids = &self.pyramids;
         let sparse = self.comps.iter().all(|c| !c.dwt.uses_pool());
         // Every band into its component's coefficients, one band per task.
@@ -3382,7 +3507,10 @@ impl Encoder {
                 let (slot, r, values) = (&slots[i], slots[i].rect(), &self.values[i]);
                 // Not sent: all zero, or dropped (and zeroed) by `fit_cap`.
                 let deq = (!segments[i].is_empty())
-                    .then(|| Dequantizer::new(slot.step_q12(seq, header.qp), header.recon_offset));
+                    .then(|| {
+                        let step = codec::split_step(slot, seq, header.qp, slot_depth[i], qp_offset);
+                        Dequantizer::new(step, header.recon_offset)
+                    });
                 map.reset(r.w, r.h, BAND_LOG2);
                 for y in 0..r.h {
                     // SAFETY: bands do not overlap, and each is one task.
@@ -3415,6 +3543,12 @@ impl Encoder {
                     };
                 }
             });
+        }
+        // Split bands back into the bands the transform inverts.
+        for (&i, &depth) in self.packet_slots.iter().zip(&self.packet_depth) {
+            let slot = &self.slots[i];
+            let coeffs = &mut self.comps[slot.comp].coeffs;
+            codec::packet_join(coeffs, slot.rect(), depth, &mut self.nonzero_rows[i]);
         }
         if sparse {
             let mut tasks: Vec<_> = self.comps.iter_mut().zip(self.recon.planes_mut()).collect();
@@ -3579,6 +3713,18 @@ const REFRESH_PLATEAU: f64 = 0.75;
 /// median gap is 0.3–1.0 dB and one refresh slot in ten is over; a small bright object
 /// crossing a 192×128 test picture measures 1.5–4 dB, and refreshing there lost 0.4 dB.
 const REFRESH_MAX_LOSS: f64 = 1.5;
+/// Weight of a bit against a squared quantizer step of error in the choice of a band's split
+/// depth (§4.5).
+const PACKET_LAMBDA: f64 = 0.1;
+/// qp steps a frame's split bands are quantized coarser than its other bands (§4.5): a split
+/// codes the finest band's texture so much better that at the band's own step it buys accuracy
+/// there with bits the rest of the picture needs more.
+const PACKET_QP_OFFSET: u8 = 1;
+/// At a fixed qp a split is taken only when its cost is under this share of the unsplit
+/// band's (§4.5): most inter frames model a split within half a percent of no split, which the
+/// model cannot tell apart, and splitting those cost Kristen 1.4–1.8% VMAF at ultraheavy.
+/// Under rate control the margin measured worse (Kristen +1.1 to +1.3% VMAF with it).
+const PACKET_MARGIN: f64 = 0.99;
 /// Camera speed (pixels per frame) below which [`Encoder::encode_pair`] codes a step of 4 frames
 /// as one B-frame group: a camera that does not move at all (static talking heads measure 0;
 /// FPV footage passes 1 while the smoothed speed settles, where groups of 4 lose 3%).

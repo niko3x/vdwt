@@ -181,6 +181,113 @@ s[n] += f(δ, d[n−1], d[n])
 - **NEON (§10.2):** lifting, split and merge kernels; each step multiplies into 32 bits and narrows with a rounding shift, bit-exact with the portable code.
 - **Open:** a streaming schedule that fuses the four vertical steps into one pass.
 
+### 4.5 Wavelet packets on the finest luma bands (implemented: `codec.rs`, normative, VERSION 13)
+A motion-compensated residual is nearly white: most of its energy sits in the finest detail
+bands, exactly where an octave decomposition has its poorest frequency resolution. In a stream
+with the `packets` flag every frame may therefore split each of its three finest luma detail
+bands (level 1: HL, LH, HH) **once or twice more**, in place, before quantization.
+
+- **The split** is one 2-D integer Haar step on the band's coefficients. Every 2×2 block
+  `a b / c d` becomes
+  ```
+  d0 = b − a    s0 = a + (d0 >> 1)        ds = s1 − s0    ss = s0 + (ds >> 1)
+  d1 = d − c    s1 = c + (d1 >> 1)        dd = d1 − d0    sd = d0 + (dd >> 1)
+  ```
+  and the four values go to the band's quadrants: `2·ss` top left, `sd` top right, `ds` bottom
+  left, `dd / 2` (towards zero) bottom right, each saturated to i16. An odd last row or column
+  passes through its axis. The factors 2 and ½ are the roots of the sub-bands' synthesis gains
+  to within the Haar's own, so the band's one quantizer step weighs every sub-band's error
+  alike. A second split applies the same step to each of the four quadrants (sixteen
+  sub-bands).
+- **The step:** a frame's split bands are quantized at `qp + offset`, an offset of 0–3 the
+  frame carries; its other bands stay at `qp`. At the band's own step a split is a trade the
+  rest of the picture loses: it makes coherent texture below the dead zone codable, so the
+  finest band takes about 40% more bits (old_town_cross, qp 40) for its lower error. That is
+  good squared-error value, but nothing a viewer or VMAF sees at that frequency. One qp step
+  coarser (9%) the split keeps almost all of its squared-error gain and hands the bits back
+  (table below). The encoder writes 1.
+- **Coding:** the split band is quantized, has its isolated values dropped and is coded exactly
+  as the band it replaces: one segment, the band's own carried contexts, the parent at half its
+  coordinates. Context sets of their own per depth gained nothing (+0.04 / −0.02%).
+- **The guide (§5.2)** of a split band still comes from the prediction's ordinary transform,
+  which is not split: a value of a sub-band stands for a 2×2 (or 4×4) block of the band, so its
+  class is the largest class of the prediction's values in that block, whichever sub-band it is
+  in. Splitting the prediction's bands the same way would save another 0.1–0.2% of the stream
+  at a fixed qp (FourPeople and ducks, qp 40; nothing measurable under rate control) and cost
+  the decoder a dense Haar pass over three quarters of the picture per frame.
+- **The join:** the decoder dequantizes the split band, then undoes the step:
+  ```
+  ss = (LL + 1) >> 1    dd = 2·HH         s0 = ss − (ds >> 1)    d0 = sd − (dd >> 1)
+  a = s0 − (d0 >> 1)    b = a + d0        s1 = s0 + ds           d1 = d0 + dd
+  c = s1 − (d1 >> 1)    d = c + d1
+  ```
+  in 32 bits, saturating to i16; twice-split bands join their quadrants first. Only rows that
+  received values are read and written, so the cost follows the residual, not the picture.
+- **Signalling:** the frame's band section starts (in its first range stream, before the mode
+  bit of §5.2's joint stream) with one raw bit, *any band split*, and then, if set, the two-bit
+  qp offset and two raw bits per band (HL, LH, HH): its depth 0, 1 or 2 (3 is invalid). A
+  frame that splits nothing pays one bit. Every frame type may split, intra and B-frames
+  included; which do is the encoder's business.
+- **The encoder's choice** (`Encoder::split_bands`, not normative): per band of a P- or
+  B-frame, the depth with the least squared error plus λ = 0.1 squared steps per modelled bit,
+  each candidate quantized at the step it would get, at the qp the frame is expected to take
+  (the last frame's under rate control). A split has to beat the unsplit band by 1%: most
+  frames model a split within half a percent of none, which the model cannot tell apart. The
+  three bands are split both ways and costed in parallel right after the transform.
+  **Intra frames and refresh frames (§5.3) split nothing.** They lay down the picture that the
+  frames after them are predicted from, and on still scenes of sharp edges (talking heads) a
+  split there costs VMAF in every frame that follows: Kristen at a fixed qp measured +1.5 to
+  +2.5% VMAF with intra splits and +3.2 to +3.8% with intra splits at offset 0, FourPeople
+  +1.4%, where the squared-error model had promised the intra frame 10–20%
+  (`EncoderConfig::packets_intra` turns them on).
+- **Scope:** the 9/7 only (a split band's scaling is not reversible, so lossless coding and the
+  sparse 5/3 inverse are left alone), and not the realtime tier, which keeps writing VERSION 12
+  streams; `--no-wavelet-packets` writes one at any tier. Level 2 and chroma are not splittable: split level-2 bands break the level-1 bands'
+  parent contexts and measured worse (−0.8% against −1.0% for level 1 alone at a fixed qp), and
+  chroma gained nothing.
+- **Why the Haar:** a 5/3 lifting step in its place measured worse (fixed qp, level 1: −0.4%
+  against −1.0%). The residual's finest band is sparse, and the shorter kernel makes fewer
+  significant values out of it. The price is that the split is a 2×2 (or 4×4) block transform
+  of the band: its quantization error has that structure in the band, which the 9/7 synthesis
+  then spreads over its overlapping kernels.
+- **Measured** (against the build without it, PSNR 6:1:1 / VMAF BD-rate; `bench/gate/packets*.json`,
+  `bench/gate/packets-2026-12-12.md`):
+
+  | set | tier | CBR | fixed qp |
+  |---|---|---|---|
+  | long (6 clips, 300 frames) | medium | −2.53 / −0.63% | −1.18 / −0.37% |
+  | long | ultraheavy | −2.65 / −1.33% | −1.39 / −0.81% |
+  | 120 frames (11 clips) | medium | −2.37 / −0.62% | −0.87 / −0.24% |
+  | 120 frames | ultraheavy | −2.16 / −0.75% | −0.82 / −0.48% |
+
+  The gain is the textured clips' (ducks −5.2 / −1.4%, old_town_cross −4.3 / −3.4%, Aerial
+  −4.4 / −0.8% under CBR at medium); crowd_run, Crosswalk and Luckfox are within ±1%. One cell
+  of the 68 is over the gate's +1%: Luckfox, long set, medium CBR, VMAF +1.02% (its 80 kbit/s
+  point loses 0.4 VMAF; a stream change that splits nothing already moves that point by 0.2).
+  Decoding on one thread costs −1 to +7% (720p, 1.5 Mbit/s; ducks at medium is the +7%),
+  encoding within ±5%.
+- **What the split's qp offset is for** (long set, medium, every frame type splitting, no
+  margin):
+
+  | split bands' qp offset | CBR | fixed qp |
+  |---|---|---|
+  | 0 | −2.50 / +0.28% | −1.53 / +0.38% |
+  | **1** | **−2.68 / −0.71%** | **−1.46 / −0.47%** |
+  | 2 | | −1.01 / −0.39% |
+  | 3 | | −0.15 / −0.88% |
+
+  At offset 0 the fixed-qp streams grow (Kristen +1.4% at qp 40) for their better PSNR, and
+  VMAF loses on five clips of six.
+- **Rejected** (medium; offset 0 and CBR unless said): depth 1 only −1.94 / +0.12%; λ 0.05
+  −2.35 / +0.35% and λ 0.2 −1.85 / +0.37%; a narrower dead zone in split bands (θ + 0.1)
+  −2.25 / +1.22%; double weight on zeroed values in the choice −2.31 / +0.38%; a split only
+  where the modelled bits do not rise (fixed qp) −0.32 / +0.69%. With offset 1: the 1% margin
+  under rate control too (Kristen +1.1 to +1.3% VMAF on the 120-frame set); splits in refresh
+  frames (Kristen, long set, medium CBR −0.8 / +1.1% against −2.2 / +0.4% without); on Kristen
+  at ultraheavy and a fixed qp, depth 1 only (+0.5 / +2.4%), any one band left out (+0.2 to
+  +0.8 / +1.1 to +1.6%) and no splits in B-frames (+0.4 / +1.4%), where the margin measures
+  +0.1 / +0.6%.
+
 ## 5. Quantization and entropy coding
 
 ### 5.1 Quantization (implemented: `quant.rs`)
@@ -573,14 +680,16 @@ four-frame group that the format still allows (three frames of latency) is not c
 
 ```
 stream    := sequence_header frame*
-sequence  := "VDWT" version:u8(=12; 10 and 11 [opt-in temporal motion trial] and 9 still decode) width:u16 height:u16 chroma_format:u8(=1, 4:2:0)
+sequence  := "VDWT" version:u8(=13 with wavelet packets, else 12; 10 and 11 [opt-in temporal motion trial] and 9 still decode)
+             width:u16 height:u16 chroma_format:u8(=1, 4:2:0)
              bit_depth:u8(=8) kernel:u8(0 = 5/3, 1 = 9/7 with 3 fraction bits)
              luma_levels:u8 chroma_levels:u8
              block_log2:u8 mesh_log2:u8(3..6)
              flags:u8(bit0 guide, bit1 continuous motion-tree CDFs,
                       bit2 range-coded band layout, bit3 per-band carried CDFs,
                       bit4 reserved, bit5 temporal motion trial [opt-in, VERSION 11],
-                      bit6 joint band streams [VERSION 12])
+                      bit6 joint band streams [VERSION 12],
+                      bit7 wavelet packets [VERSION 13; needs bit6 and the 9/7])
              fps_num:u32 fps_den:u32
              luma_weights:u16[1+3·Ly] chroma_weights:u16[1+3·Lc]       (Q12 step weights)
 frame     := varint(len) payload
@@ -607,12 +716,17 @@ payload   := type_frame:u8(bits0-1 type: 0 = I, 1 = Repeat, 2 = P, 3 = B;
                                                                         B-frames, searched modes
              [blend: varint(len) root choices]                          B-frames, blend mode
              layout: varint(len) range-coded length of every band, in coding order
-                     (with flag bit 6: first a raw mode bit 0)
+                     (with flag bit 6: first a raw mode bit 0; with flag bit 7: before that
+                      the frame's split choice, see `split`)
              segments: range-coded band data, concatenated in coding order; layout gives the
                        length of each, and length 0 means the band is absent
-             | joint: varint(len) one range stream: mode bit 1, a presence symbol per band,
-                      then every present band in coding order       (flag bit 6 only)
+             | joint: varint(len) one range stream: [split] mode bit 1, a presence symbol per
+                      band, then every present band in coding order (flag bit 6 only)
              [loop: varint(len) loop filter]                            if flag bit 5
+split     := raw bits in the band section's first range stream (flag bit 7 only): any:1, then if
+             set qp_offset:2 (the split bands' step is the band's at qp + qp_offset) and a
+             depth:2 (0, 1 or 2; 3 is invalid) for each of the luma level-1 bands HL, LH, HH:
+             how often the frame split that band (§4.5)
 loop      := per plane Y, U, V (bits MSB first): on:1, then if on 12 coefficient
              differences as signed Exp-Golomb codes (0, 1, −1, 2, …), §5.4
 motion    := 8 global corner-vector changes, each a magnitude class (16-ary symbol) plus raw
@@ -1044,7 +1158,9 @@ refinement, zero-copy output, static global-motion zero, chroma step 0.85, no ha
 static camera, a one-shot −2 opening keyframe when frame 1 starts a new scene, final intra
 frames in a known-length stream coarsened to `qp`, and no half-pel at ultraheavy on a truly still
 camera); and the 2026-10-26 encoder-only perceptual round (causal frame AQ and a sharpened
-in-loop-filter target, six-point hybrid **+5.57%**, no syntax change). Per-round tables, the old
+in-loop-filter target, six-point hybrid **+5.57%**, no syntax change); refresh frames and the
+motion grid by trial (2026-12-11, encoder only); and wavelet packets on the finest luma bands
+(2026-12-12, VERSION 13, §4.5). Per-round tables, the old
 tier names and every rejected parameter are in
 the internal lab notes. The complete accepted/rejected/open experiment table is
 the internal lab notes; the charts in `videos/` are the current comparison.

@@ -673,6 +673,182 @@ fn refresh_frames_refine_a_held_shot_and_decode_exactly() {
     assert!(sse < plain_sse, "squared error {sse} against {plain_sse}");
 }
 
+/// A drifting scene with fine texture that motion cannot predict: 2×2-pixel tiles whose
+/// brightness changes from frame to frame. Its residual is the kind a split band codes well.
+fn fine_texture(w: usize, h: usize, n: usize) -> Vec<Frame> {
+    (0..n)
+        .map(|t| {
+            let mut f = frame(w, h, 3, t);
+            let mut rng = SplitMix64::new(4000 + t as u64);
+            for y in (0..h & !1).step_by(2) {
+                for x in (0..w & !1).step_by(2) {
+                    let d = rng.range_i32(-14, 14);
+                    for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                        let v = &mut f.y.row_mut(y + dy)[x + dx];
+                        *v = (i32::from(*v) + d).clamp(0, 255) as u8;
+                    }
+                }
+            }
+            f
+        })
+        .collect()
+}
+
+#[test]
+fn packets_split_the_finest_luma_bands_and_decode_exactly() {
+    let (w, h) = (176, 104);
+    let frames = fine_texture(w, h, 30);
+    let (mut split, mut intra_split) = (0, 0);
+    for (qp, rate, intra) in [
+        (16, None, false),
+        (40, None, false),
+        (40, None, true),
+        (56, None, true),
+        (40, Some(400_000), false),
+    ] {
+        let run = |packets: bool| {
+            let mut cfg = EncoderConfig::new(w, h);
+            cfg.qp = qp;
+            cfg.intra_period = 12;
+            cfg.rate_control = rate.map(vdwt::RateControl::new);
+            cfg.packets = packets;
+            cfg.packets_intra = intra;
+            let mut enc = Encoder::new(cfg).unwrap();
+            assert_eq!(enc.sequence_header().packets, packets);
+            let mut stream = Vec::new();
+            enc.sequence_header().write(&mut stream);
+            let (mut recons, mut inter, mut depths) = (Vec::new(), Vec::new(), Vec::new());
+            for f in &frames {
+                let stats = enc.encode_frame(f, &mut stream).unwrap();
+                recons.push(enc.recon().clone());
+                inter.push(stats.inter);
+                depths.push(stats.packets);
+            }
+            let e = Encoded {
+                stream,
+                recons,
+                inter,
+            };
+            assert_decodes(&e, &format!("qp {qp}, packets {packets}"));
+            (e, depths)
+        };
+        let (plain, none) = run(false);
+        assert_eq!(plain.stream[4], bitstream::VERSION_JOINT);
+        assert!(none.iter().all(|d| *d == [0; 3]));
+        let (e, depths) = run(true);
+        assert_eq!(e.stream[4], bitstream::VERSION_PACKETS);
+        assert!(depths.iter().flatten().all(|&d| d <= 2));
+        for (d, &inter) in depths.iter().zip(&e.inter) {
+            split += usize::from(inter && *d != [0; 3]);
+            intra_split += usize::from(!inter && *d != [0; 3]);
+            // An intra frame splits only where the configuration asks for it.
+            assert!(inter || intra || *d == [0; 3]);
+        }
+        assert_ne!(e.stream, plain.stream);
+    }
+    assert!(split >= 20, "{split} split P-frames");
+    assert!(intra_split >= 1, "{intra_split} split intra frames");
+}
+
+#[test]
+fn packets_split_b_frames_and_decode_exactly() {
+    let (w, h) = (176, 104);
+    let frames = fine_texture(w, h, 21);
+    let decode = |stream: &[u8], expected: &[Frame], what: &str| {
+        let (seq, payloads) = bitstream::split_stream(stream).unwrap();
+        assert!(seq.packets);
+        assert_eq!(payloads.len(), expected.len());
+        let mut dec = Decoder::new(seq).unwrap();
+        let mut bi = 0;
+        for (i, (p, r)) in payloads.iter().zip(expected).enumerate() {
+            let header = FrameHeader::parse(&mut bitstream::ByteReader::new(p)).unwrap();
+            bi += usize::from(header.frame_type == FrameType::Bi);
+            assert!(same(dec.decode_frame(p).unwrap(), r), "{what}: payload {i}");
+        }
+        bi
+    };
+    for (qp, group) in [(28, 2), (44, 4)] {
+        let mut cfg = EncoderConfig::new(w, h);
+        cfg.qp = qp;
+        cfg.packets = true;
+        let (stream, expected) = encode_groups(cfg.clone(), &frames, group);
+        assert_eq!(decode(&stream, &expected, "groups"), 20 / group * (group - 1));
+        // B-frames split their bands too.
+        let mut enc = Encoder::new(cfg).unwrap();
+        let mut out = Vec::new();
+        enc.encode_frame(&frames[0], &mut out).unwrap();
+        let refs: Vec<&Frame> = frames[1..1 + group].iter().collect();
+        let stats = enc.encode_group(&refs, &mut out).unwrap();
+        let split = stats.iter().filter(|s| s.bi && s.packets != [0; 3]).count();
+        assert!(split >= 1, "qp {qp}: no B-frame of the group split a band");
+    }
+    // The ultraheavy tier's pairs, at a fixed qp and under rate control.
+    for rate in [None, Some(300_000)] {
+        let mut cfg = EncoderConfig::new(w, h);
+        cfg.qp = 40;
+        cfg.effort = 3;
+        cfg.packets = true;
+        cfg.rate_control = rate.map(vdwt::RateControl::new);
+        let (stream, expected) = encode_pairs(cfg, &frames);
+        decode(&stream, &expected, "pairs");
+    }
+}
+
+#[test]
+fn packets_are_off_where_the_stream_cannot_carry_them() {
+    for which in 0..3 {
+        let mut cfg = EncoderConfig::new(96, 64);
+        cfg.packets = true;
+        match which {
+            0 => cfg.lossless = true,
+            1 => cfg.wavelet = vdwt::dwt::Wavelet::Reversible53,
+            _ => cfg.realtime = true,
+        }
+        let frames = fine_texture(96, 64, 3);
+        let e = encode(cfg, &frames);
+        let (seq, _) = bitstream::split_stream(&e.stream).unwrap();
+        assert!(!seq.packets, "case {which}");
+        assert_decodes(&e, &format!("case {which}"));
+    }
+}
+
+#[test]
+fn corrupt_packet_frames_never_panic() {
+    let frames = fine_texture(96, 64, 4);
+    let mut cfg = EncoderConfig::new(96, 64);
+    cfg.qp = 24;
+    cfg.packets = true;
+    let e = encode(cfg, &frames);
+    let (seq, payloads) = bitstream::split_stream(&e.stream).unwrap();
+    let mut rng = SplitMix64::new(42);
+    let mut dec = Decoder::new(seq).unwrap();
+    dec.decode_frame(payloads[0]).unwrap();
+    for i in 0..1500 {
+        let mut p = payloads[1 + i % 3].to_vec();
+        match i % 3 {
+            0 => p.truncate(rng.below(p.len() as u64) as usize),
+            1 => {
+                for _ in 0..rng.range_usize(1, 8) {
+                    let at = rng.below(p.len() as u64) as usize;
+                    p[at] ^= 1 << rng.below(8);
+                }
+            }
+            _ => {
+                // Garbage where the band section's split depths are.
+                let keep = p.len().min(6 + rng.below(40) as usize);
+                p.truncate(keep);
+                p.extend((0..rng.below(120)).map(|_| rng.next_u64() as u8));
+            }
+        }
+        let _ = dec.decode_frame(&p);
+    }
+    let mut fresh = Decoder::new(bitstream::split_stream(&e.stream).unwrap().0).unwrap();
+    assert!(same(
+        dec.decode_frame(payloads[0]).unwrap(),
+        fresh.decode_frame(payloads[0]).unwrap()
+    ));
+}
+
 #[test]
 fn b_frames_need_their_kept_reference_and_never_panic() {
     let frames = clip(96, 64, 7, None);

@@ -794,6 +794,73 @@ impl Guide {
         Self { levels }
     }
 
+    /// The guide of a band that was split `depth` times in place (wavelet packets), from the
+    /// transform of the prediction, which is not split: a value of a sub-band stands for a
+    /// `2^depth`-wide block of the band, so its class is the largest class of the prediction's
+    /// values in that block, whatever sub-band it is in.
+    pub fn build_split(
+        coeffs: &Plane<i16>,
+        band: Rect,
+        step_q12: u64,
+        max_log2: u32,
+        depth: u8,
+    ) -> Self {
+        let mut guide = Self::build(coeffs, band, step_q12, max_log2);
+        if depth == 0 || band.is_empty() {
+            return guide;
+        }
+        // The prediction's classes per `2^depth`-wide block of the band.
+        debug_assert!(u32::from(depth) <= max_log2);
+        let level = &guide.levels[usize::from(depth).min(guide.levels.len()) - 1];
+        let (bw, blocks) = (level.w, &level.class);
+        // A position of the split band to its block: fold it into its sub-band `depth` times.
+        let fold = |n: usize| -> Vec<usize> {
+            (0..n)
+                .map(|mut x| {
+                    let mut len = n;
+                    for _ in 0..depth {
+                        let half = len.div_ceil(2);
+                        if x >= half {
+                            x -= half;
+                            len -= half;
+                        } else {
+                            len = half;
+                        }
+                    }
+                    x
+                })
+                .collect()
+        };
+        let (fx, fy) = (fold(band.w), fold(band.h));
+        let (w, h) = (band.w.div_ceil(2), band.h.div_ceil(2));
+        let mut first = spare::take(w * h);
+        // The two block rows under a row of the level, then the two columns under each value.
+        let mut both = spare::take::<u8>(bw);
+        for (by, row) in first.chunks_exact_mut(w).enumerate() {
+            let top = &blocks[fy[2 * by] * bw..][..bw];
+            let bottom = &blocks[fy[(2 * by + 1).min(band.h - 1)] * bw..][..bw];
+            for ((m, &a), &b) in both.iter_mut().zip(top).zip(bottom) {
+                *m = a.max(b);
+            }
+            for (o, pair) in row.iter_mut().zip(fx.chunks(2)) {
+                *o = both[pair[0]].max(both[pair[pair.len() - 1]]);
+            }
+        }
+        spare::give(both);
+        for level in guide.levels.drain(..) {
+            spare::give(level.class);
+        }
+        guide.levels.push(GuideLevel { w, h, class: first });
+        for _ in 2..=max_log2 {
+            let prev = guide.levels.last().expect("level 1 exists");
+            let (w, h) = (prev.w.div_ceil(2), prev.h.div_ceil(2));
+            let mut class = spare::take(w * h);
+            coarser_classes(&prev.class, prev.w, prev.h, &mut class);
+            guide.levels.push(GuideLevel { w, h, class });
+        }
+        guide
+    }
+
     /// A guide whose every block has the same class, for the realtime mode that skips the
     /// prediction DWT. The level dimensions match [`Guide::build`].
     pub fn flat(band: Rect, max_log2: u32, class: u8) -> Self {
@@ -1291,6 +1358,74 @@ mod tests {
             let mut want = vec![0u8; w.div_ceil(2) * h.div_ceil(2)];
             guide_classes(&plane, band, t, &mut want);
             assert_eq!(guide.levels[0].class, want, "{w}x{h}");
+        }
+    }
+
+    /// A split band's guide: every value's class is the largest of the prediction's values
+    /// in the block of the unsplit band it stands for.
+    #[test]
+    fn a_split_bands_guide_reads_the_unsplit_prediction() {
+        let mut rng = SplitMix64::new(21);
+        for _ in 0..120 {
+            let (w, h) = (rng.range_usize(1, 50), rng.range_usize(1, 30));
+            let mut plane = Plane::new(w + 2, h + 1);
+            for v in plane.rows_mut().flatten() {
+                *v = if rng.below(4) == 0 {
+                    rng.below(2000) as i16 - 1000
+                } else {
+                    0
+                };
+            }
+            let band = Rect { x0: 2, y0: 1, w, h };
+            let step = 4096 * (1 + rng.below(40));
+            let class = |m: u64| {
+                (4 * m * 4096 >= step) as u8 + (m * 4096 >= step) as u8 + (m * 4096 >= 4 * step) as u8
+            };
+            assert_eq!(
+                Guide::build_split(&plane, band, step, 4, 0).levels[0].class,
+                Guide::build(&plane, band, step, 4).levels[0].class
+            );
+            for depth in 1..=2u8 {
+                // Where a position of the split band sits in its sub-band.
+                let fold = |mut x: usize, mut len: usize| {
+                    for _ in 0..depth {
+                        let half = len.div_ceil(2);
+                        if x >= half {
+                            x -= half;
+                            len -= half;
+                        } else {
+                            len = half;
+                        }
+                    }
+                    x
+                };
+                let size = 1usize << depth;
+                let guide = Guide::build_split(&plane, band, step, 4, depth);
+                let (gw, gh) = (w.div_ceil(2), h.div_ceil(2));
+                assert_eq!((guide.levels[0].w, guide.levels[0].h), (gw, gh));
+                assert_eq!(guide.levels.len(), 4);
+                for by in 0..gh {
+                    for bx in 0..gw {
+                        let mut largest = 0u64;
+                        for y in (2 * by..2 * by + 2).filter(|&y| y < h) {
+                            for x in (2 * bx..2 * bx + 2).filter(|&x| x < w) {
+                                let (fx, fy) = (fold(x, w), fold(y, h));
+                                for yy in (fy * size..(fy + 1) * size).filter(|&y| y < h) {
+                                    for xx in (fx * size..(fx + 1) * size).filter(|&x| x < w) {
+                                        let p = plane.get(band.x0 + xx, band.y0 + yy);
+                                        largest = largest.max(u64::from(p.unsigned_abs()));
+                                    }
+                                }
+                            }
+                        }
+                        assert_eq!(
+                            guide.levels[0].class[by * gw + bx],
+                            class(largest),
+                            "{w}x{h} depth {depth} block {bx},{by}"
+                        );
+                    }
+                }
+            }
         }
     }
 

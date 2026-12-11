@@ -266,6 +266,11 @@ impl BitsModel {
         }
     }
 
+    /// A class's fitted `(a, b)`: bits per nonzero value, `a − b·log2(density)`.
+    pub fn beta(class: usize) -> (f64, f64) {
+        Self::BETA[class]
+    }
+
     /// Modelled bits of a band of `coefficients` values with the given statistics (uncorrected).
     pub fn band_bits(
         &self,
