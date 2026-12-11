@@ -310,8 +310,16 @@ The traversal is Z-order within blocks, and blocks go in raster order. That way 
 - **Target:** `R/fps − queue`, which drains the queue. It is held below `cap/1.15` so estimation error rarely hits the cap.
   - **Keyframes** (intra frames that P-frames will predict from) aim at `1.3·R/fps − queue`, still below `cap/1.15`: their quality carries into every P-frame after them. At the default 1.5-frame limit that is exactly where the cap binds. With a 3-frame limit, 2 frame budgets helped the synthetic clips but cost 0.2 dB (2 dB on the worst frame) on real footage, whose P-frames then starve while the queue drains (HISTORY.md).
 - **qp choice:** binary search over 0–127 for the qp just under the target, then the nearer of it and its neighbour. qp steps are about 9% in rate, and always rounding down left about 5% of the link unused.
-- **Credit (2026-10-24 round, §10.5):** unused capacity is not discarded. The queue may go negative down to one delay limit's worth of bits; the cap `max_delay·budget − queue` grows by the credit, so an easy stretch pays for the hard frame after it. The bound keeps every frame's queueing delay within the limit.
+- **Credit (2026-10-24 round, §10.5):** unused capacity is not discarded. The queue may go negative down to one delay limit's worth of bits; the cap `max_delay·budget − queue` grows by the credit, so an easy stretch pays for the hard frame after it. The bound keeps every frame's queueing delay within the limit **on a link that banks idle time** (a token bucket). On a link that cannot, a frame that spends credit queues longer: the benchmark gate's `delay` column measures that queue, and it reaches about 2 frames on the 60 fps talking heads at the 1.5-frame limit (FourPeople at 300 kbit/s: 16 of 300 frames above 1.5 budgets, worst 2.24) and 3.6–3.9 at ultraheavy's 3 (2026-12-11).
 - **Quality ceiling:** from the same band histograms the controller estimates the frame's distortion at the candidate qp (`MagnitudeHistogram::distortion`, mapped to pixels through the MSE step weights). A frame is not coded finer than `quality_cap` dB of luma PSNR (default 50, `--quality-cap`; 0 disables); the bits it leaves are banked as credit. The ceiling waits until the reference is within 2 dB of it, so a P-frame repairing a coarse keyframe is never capped, and keyframes get a 2 dB bonus. This is what stops a constant-bitrate encoder from spending a whole static scene's link on refininng an unchanging picture; it is also why the static/quiet content in §10.5 uses less of the link while its measured PSNR changes by less than 0.1 dB.
+
+**Refresh frames (encoder only, 2026-12-11; `refresh`, `--no-refresh`).** One qp per frame cannot refine a still background while it also pays for the moving parts: on the 60 fps talking heads the rate-controlled stream needed 50–100% more bits than the codec's own fixed-qp curve, whose large opening intra frame codes the background once (FourPeople at 300 kbit/s settles at qp 49 and 31.2 dB; fixed qp with the same P-frame bytes holds 32.9 dB, and the intra frame's qp alone moves that: 31.3 / 32.1 / 32.7 / 32.9 dB at qp 49 / 45 / 41 / 39).
+- **What a refresh frame is:** a P-frame whose transform coefficients are zeroed before the rate plan everywhere but in one horizontal stripe, and inside the stripe wherever the picture is not still. The planner then finds a much finer qp for the same frame budget. The stripe walks down the picture; its height (16 rows up, from 48) follows the qp the planner found against a goal of the normal frames' qp − 10 (×0.8 when coarser, ×1.25 when finer). Moving parts get no residual in that frame (their vectors still update) and the next normal frame repairs them. The rate model does not learn from refresh frames, and motion λ keeps the normal frames' qp. Nothing in the stream says so: a decoder sees an ordinary P-frame.
+- **Stillness:** per 16×16 luma cell, the summed absolute change of its sixteen 4×4 block sums against the previous source frame (noise averages out of a block sum; motion and lighting do not); a cell is still after four frames under 1.2 per sample. The map only follows a held shot.
+- **When:** every third P-frame while the shot is held (camera under 0.2 px/frame), at least 65% of the picture is still, the scene is a second old, the normal frames' qp has stopped falling (fast running mean within 0.75 of the slow one), and the frame's bare prediction is within 1.5 dB of the last reconstruction. Every one of these earned its place: without the stillness map and the held-shot test, crowd_run, ducks and old_town lost 9–31%; while the qp still falls, spreading bits evenly beats stripes (a clip with a cut every 1.3 s lost 0.25 dB); a small bright object crossing a 192×128 picture lost 0.4 dB until frames that need their residual were left alone.
+- **Gain** (long benchmark set, CBR, PSNR 6:1:1 / VMAF BD-rate): FourPeople −14.9 / −11.9% and Kristen −14.3 / −9.3% at medium, −18.3 / −9.9% and −18.7 / −8.8% in realtime mode; the other clips never trigger it and are byte-identical. Fixed-qp streams are unchanged. B-frame pairs (ultraheavy on a still camera) do not use it: a pair's anchor as a refresh frame lost 0.3–1.1 dB, and breaking every second pair into a refresh frame and a P-frame gained only 1–3%.
+- **Cost:** the stillness pass and the stripe's zeroing take about 0.7 ms per 720p frame in realtime mode on the i5-10210U (7.5 → 8.1 ms) and 1.6 ms at medium; not yet measured on the Pi.
+- **Limits:** tuned on the two long still-camera clips at hand; the ramp after an intra frame is untouched (starting the stripes there gained 0.15–0.2 dB on those two and cost a clip with cuts 0.5 dB).
 
 **Enforcement after coding, exact, no re-encode.** Every band is a separate segment, so the encoder knows the frame's true size before writing it. When it exceeds the cap:
 1. **Drop bands from the end of the coding order** (finest first). Bands depend only on earlier, coarser ones, so the remainder decodes exactly. The reconstruction zeroes the dropped bands too.
@@ -993,6 +1001,27 @@ The encoder tracks the mean global displacement over the frame corners, smoothed
   400 kbit/s +0.17 / +0.27, forest +0.02 / +0.04. Still cameras keep their rule (a talking head
   with a moving speaker lost 0.2 dB at 32, while a720 gained 0.2: no probe signal told them
   apart). Above the threshold canyon wants the finer grid (−0.22 dB at 32 at 1.5 Mbit/s);
+- from medium up, trial encodes then check the probes' grid (`probe_mesh_trial`, 2026-12-11;
+  `--no-mesh-trial`): the first six frames are coded at a fixed qp with 8, 16 and 32 pixels, and
+  the grid whose P-frames are cheapest at equal quality (bytes corrected for PSNR 6:1:1 at
+  2.5 dB per doubling) replaces the probes' when it wins by 2%. Under rate control the qp is
+  first found where the probes' grid fits the frame budget: the stream's own first frames are a
+  ramp from a coarse intra frame, where every grid looks alike. A still camera may only be
+  refined, since six frames at 60 fps do not show a speaker's motion to come. The rules above
+  were fitted on a few clips and miss others: under rate control FourPeople and Kristen
+  (60 fps, held at 32) want 16 (−8.2 / −8.7% and −3.2 / −5.4%, PSNR 6:1:1 / VMAF), crowd_run
+  wants 8 above 1.5 Mbit/s (−5.6 / −2.5%), and at a fixed qp the adaptive probe halves the
+  288p RC-car clip's 16 to 8 where 16 is 8.4% better. Long set, medium: CBR −3.1 / −2.8%,
+  fixed qp −2.6 / −1.4%, no cell worse than +0.5%; on the 120-frame set of eleven clips −2.3 /
+  −2.3% with none worse. Ultraheavy: CBR crowd_run −13.1 / −7.0%, fixed qp crowd_run −10.8 /
+  −6.6% and the RC-car clip −15.0 / −16.9%. The trials are skipped on a still camera in the
+  ultraheavy tier at a fixed qp: that stream is coded in B-frame groups of 4, which P-frame
+  trials misjudge (FourPeople and old_town_cross got 8 pixels and 3–4% more bits), and trials
+  coded in groups judged worse still (Kristen +6–9% at three of four qps). One known miss:
+  RollerCoaster at medium and a fixed qp takes 8 pixels by a wide margin on its first six
+  frames and is +1.2 / +1.6% over 120. It costs the time of about 30 frames once (0.25 →
+  0.8 s for the first seven 720p frames here, 0.4 → 1.4 s at ultraheavy). The best grid does not change within a clip (choosing it per
+  30–100 frames instead adds 0.0–0.3%), so it stays a sequence parameter;
 - ultraheavy pairs static frames as B even when the motion share is small; the B qp comes from
   its share of the group budget;
 - identical source frames become 7-byte Repeat frames once the picture is 45 dB, so a still

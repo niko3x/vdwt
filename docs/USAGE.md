@@ -32,6 +32,8 @@ and memory stays constant however long it runs.
 | `--tune psnr` / `perceptual` | `psnr` (default) maximizes PSNR; `perceptual` keeps more fine detail at some PSNR cost. |
 | `--lossless` | Exact reconstruction. |
 | `--postfilter auto` | Let the encoder choose a display sharpening strength per scene and signal it in the stream. |
+| `--no-refresh` | Turn off refresh frames: under `--bitrate`, on a held shot, some P-frames refine a stripe of the still background at a much finer qp. |
+| `--no-mesh-trial` | Keep the motion grid the start-up probes choose, without the trial encodes of the first frames (medium and up). |
 
 ## decode
 

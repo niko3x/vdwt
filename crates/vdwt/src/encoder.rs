@@ -212,6 +212,10 @@ pub struct EncoderConfig {
     pub realtime: bool,
     /// Fit and send the in-loop Wiener filter where it pays (§5.4).
     pub loop_filter: bool,
+    /// Refresh frames (§5.3): under rate control, on a held and mostly still shot whose qp has
+    /// stopped falling, every third P-frame codes only the still part of one stripe of the
+    /// picture, which the frame's budget then buys at a much finer qp. Encoder-only.
+    pub refresh: bool,
     /// Derive inter bands' texture guide from the prediction's transform. Off (the realtime mode)
     /// uses a flat guide and skips the prediction DWT on both sides; a small bitrate cost.
     pub guide: bool,
@@ -253,6 +257,7 @@ impl EncoderConfig {
             intra_period: 0,
             mesh_log2: default_mesh_log2(width, height),
             loop_filter: true,
+            refresh: true,
             filter: None,
             prediction: None,
             mesh_refinement: true,
@@ -398,6 +403,8 @@ pub struct FrameStats {
     pub motion: Option<MotionStats>,
     /// Bands dropped to stay within the rate-control cap.
     pub dropped_bands: usize,
+    /// A refresh frame (§5.3): only the still part of one stripe was coded.
+    pub refresh: bool,
     /// Nothing fitted the cap, so a Repeat frame was sent instead.
     pub repeated: bool,
     /// Not even a Repeat frame fitted the cap, so nothing was written: the receiver keeps showing
@@ -595,6 +602,21 @@ pub struct Encoder {
     /// qp chosen for the last frame (sent or not), for motion decisions made before this
     /// frame's qp is known.
     last_qp: u8,
+    /// Refresh frames (§5.3): the stripe's height in luma rows and where the next one starts.
+    refresh_rows: f64,
+    refresh_pos: usize,
+    /// qp of the last P-frame that was not a refresh frame.
+    normal_qp: u8,
+    /// Fast and slow running means of the normal P-frames' qp: while the fast one is below the
+    /// slow one the picture is still sharpening by itself, and refresh frames would only
+    /// reorder that.
+    qp_fast: f64,
+    qp_slow: f64,
+    /// The previous source luma and, per 16×16 cell, for how many frames it has not changed
+    /// ([`Self::update_still`]); `still_live` while the map follows a held shot.
+    still_prev: Vec<u8>,
+    still_age: Vec<u16>,
+    still_live: bool,
     /// Running activity for the causal frame-qp adaptation, separately for intra and inter
     /// frames, and how many frames have fed it.
     aq_intra: f64,
@@ -800,6 +822,14 @@ impl Encoder {
             motion_hint: Affine::default(),
             cut_suspect: false,
             last_qp: cfg.qp,
+            refresh_rows: REFRESH_ROWS,
+            refresh_pos: 0,
+            normal_qp: cfg.qp,
+            qp_fast: f64::NAN,
+            qp_slow: f64::NAN,
+            still_prev: Vec::new(),
+            still_age: Vec::new(),
+            still_live: false,
             aq_intra: 0.0,
             aq_inter: 0.0,
             aq_intra_frames: 0,
@@ -1021,6 +1051,9 @@ impl Encoder {
         self.times = StageTimes::default();
         let mut watch = Stopwatch::start();
 
+        if self.cfg.refresh && self.cfg.p_frames && self.rate.is_some() {
+            self.update_still(&frame.y);
+        }
         let mut inter = self.cfg.p_frames
             && self.has_frame
             && (self.cfg.intra_period == 0 || self.since_intra + 1 < self.cfg.intra_period);
@@ -1080,6 +1113,54 @@ impl Encoder {
         if self.pair_anchor {
             if let Some(rc) = &self.rate {
                 self.group_budget = self.group_len as f64 * rc.budget() - rc.queue_bits();
+            }
+        }
+        // A refresh frame (§5.3): a held shot, mostly still, at least a second old, whose qp
+        // has stopped falling. While the picture still sharpens by itself the stripes would
+        // only reorder that, and they lose to it.
+        let mut refreshing = inter
+            && self.cfg.refresh
+            && self.rate.is_some()
+            && !self.pair_anchor
+            && self.still_live
+            && self.camera_speed.is_finite()
+            && self.camera_speed < REFRESH_CAMERA_SPEED
+            && self.since_intra >= self.refresh_start()
+            && self.since_intra.is_multiple_of(REFRESH_PERIOD)
+            && self.qp_fast >= self.qp_slow - REFRESH_PLATEAU
+            // Refining a still patch of a moving scene (sky under a slow pan) does not last.
+            && self.still_share(0, self.seq.height) >= REFRESH_PICTURE_SHARE;
+        // Not on a frame whose moving parts need their residual: outside the stripe a refresh
+        // frame shows the bare prediction.
+        if refreshing
+            && crate::metrics::psnr_u8(&frame.y, &self.pred.y) < self.last_psnr - REFRESH_MAX_LOSS
+        {
+            refreshing = false;
+        }
+        if refreshing {
+            // The next stripe with enough still cells to be worth a frame; none: a normal frame.
+            let rows = (self.refresh_rows.round() as usize).clamp(16, self.seq.height);
+            let mut found = None;
+            let mut pos = self.refresh_pos;
+            let mut walked = 0;
+            while walked < self.seq.height {
+                if pos >= self.seq.height {
+                    pos = 0;
+                }
+                let end = (pos + rows).min(self.seq.height);
+                if self.still_share(pos, end) >= REFRESH_STRIPE_SHARE {
+                    found = Some((pos, end));
+                    break;
+                }
+                walked += end - pos;
+                pos = end;
+            }
+            match found {
+                Some((y0, y1)) => {
+                    self.keep_stripe(y0, y1);
+                    self.refresh_pos = y1;
+                }
+                None => refreshing = false,
             }
         }
         let plan = if self.rate.is_some() {
@@ -1200,13 +1281,37 @@ impl Encoder {
             }
             None => (0, false),
         };
-        self.last_qp = header.qp;
+        if refreshing {
+            // The stripe height follows the qp the rate control found for it: finer than the
+            // goal means the stripe was too small for its share of the link.
+            let goal = self.normal_qp.saturating_sub(REFRESH_QP_STEP);
+            if header.qp > goal {
+                self.refresh_rows = (self.refresh_rows * 0.8).max(16.0);
+            } else if header.qp < goal {
+                self.refresh_rows = (self.refresh_rows * 1.25).min(self.seq.height as f64);
+            }
+        } else {
+            self.last_qp = header.qp;
+            if inter {
+                self.normal_qp = header.qp;
+                let qp = f64::from(header.qp);
+                if self.qp_fast.is_nan() {
+                    (self.qp_fast, self.qp_slow) = (qp, qp);
+                } else {
+                    self.qp_fast += (qp - self.qp_fast) / 3.0;
+                    self.qp_slow += (qp - self.qp_slow) / 8.0;
+                }
+            } else {
+                (self.qp_fast, self.qp_slow) = (f64::NAN, f64::NAN);
+            }
+        }
         let start = out.len();
         let mut stats = FrameStats {
             qp: header.qp,
             postfilter_strength: header.postfilter_strength,
             dropped_bands,
             repeated,
+            refresh: refreshing,
             ..FrameStats::default()
         };
         if repeated {
@@ -1308,7 +1413,9 @@ impl Encoder {
                 .as_ref()
                 .map_or(0.0, |rc| self.estimate_bits(rc, inter, p.qp));
             let rc = self.rate.as_mut().expect("a plan implies rate control");
-            rc.model.learn(inter, coded_bits, modelled);
+            if !refreshing {
+                rc.model.learn(inter, coded_bits, modelled);
+            }
             rc.finish_frame(8.0 * stats.bytes as f64);
             stats.rate = Some(RateStats {
                 target_bits: p.target,
@@ -2234,6 +2341,100 @@ impl Encoder {
             0 if !self.static_camera() => 0,
             3 => 0,
             _ => SEARCH_STRIPES,
+        }
+    }
+
+    /// A refresh frame's stripe (§5.3): zeroes every transform coefficient outside luma rows
+    /// `y0..y1`, and inside them where the picture is not still, so the frame codes only the
+    /// stripe's still part. Moving parts get no residual this frame (their vectors still
+    /// update); the next normal frame repairs them.
+    fn keep_stripe(&mut self, y0: usize, y1: usize) {
+        let (cw, ch) = (self.seq.width / 16, self.seq.height / 16);
+        let still: Vec<bool> = self.still_age.iter().map(|&a| a >= STILL_AGE).collect();
+        for i in 0..self.slots.len() {
+            let slot = &self.slots[i];
+            let r = slot.rect();
+            let shift = slot.sb.level + usize::from(slot.comp > 0);
+            let (a, b) = (y0 >> shift, (y1 + (1 << shift) - 1) >> shift);
+            let coeffs = &mut self.comps[slot.comp].coeffs;
+            for y in 0..r.h {
+                let row = coeffs.row_span_mut(r.y0 + y, r.x0, r.w);
+                let cy = (y << shift) >> 4;
+                if y < a || y >= b || cy >= ch {
+                    row.fill(0);
+                    continue;
+                }
+                for (x, c) in row.iter_mut().enumerate() {
+                    let cx = (x << shift) >> 4;
+                    if cx >= cw || !still[cy * cw + cx] {
+                        *c = 0;
+                    }
+                }
+            }
+        }
+    }
+
+    /// The share of the 16×16 cells in luma rows `y0..y1` that have been still long enough.
+    fn still_share(&self, y0: usize, y1: usize) -> f64 {
+        let (cw, ch) = (self.seq.width / 16, self.seq.height / 16);
+        let (a, b) = ((y0 / 16).min(ch), y1.div_ceil(16).min(ch));
+        if a >= b || self.still_age.len() != cw * ch {
+            return 0.0;
+        }
+        let cells = &self.still_age[a * cw..b * cw];
+        cells.iter().filter(|&&age| age >= STILL_AGE).count() as f64 / cells.len() as f64
+    }
+
+    /// Frames after an intra frame before the first refresh frame: one second. A scene that
+    /// has lasted that long is likelier to last long enough to pay the stripes back.
+    fn refresh_start(&self) -> u32 {
+        (f64::from(self.cfg.fps_num) / f64::from(self.cfg.fps_den.max(1))).round() as u32
+    }
+
+    /// Ages the stillness map with a new source frame: a 16×16 cell is still while the means
+    /// of its sixteen 4×4 blocks move by less than [`STILL_SCORE`] on average against the last
+    /// frame (noise averages out of a block mean; motion and lighting do not). The map only
+    /// follows a held shot (it costs about a millisecond per 720p frame): on a moving camera
+    /// it is dropped, and starts afresh when the camera comes to rest.
+    fn update_still(&mut self, y: &Plane<u8>) {
+        let (w, h) = (y.width(), y.height());
+        let (cw, ch) = (w / 16, h / 16);
+        if !(self.camera_speed.is_finite() && self.camera_speed < REFRESH_CAMERA_SPEED) {
+            self.still_live = false;
+            return;
+        }
+        if !self.still_live || self.still_prev.len() != w * h {
+            self.still_prev.resize(w * h, 0);
+            self.still_age.clear();
+            self.still_age.resize(cw * ch, 0);
+            self.still_live = true;
+        } else {
+            for cy in 0..ch {
+                for cx in 0..cw {
+                    let mut score = 0i32;
+                    for by in 0..4 {
+                        let mut sums = [0i32; 4];
+                        for yy in 0..4 {
+                            let row = cy * 16 + by * 4 + yy;
+                            let now = y.row_span(row, cx * 16, 16);
+                            let old = &self.still_prev[row * w + cx * 16..][..16];
+                            for x in 0..16 {
+                                sums[x / 4] += i32::from(now[x]) - i32::from(old[x]);
+                            }
+                        }
+                        score += sums.iter().map(|d| d.abs()).sum::<i32>();
+                    }
+                    let age = &mut self.still_age[cy * cw + cx];
+                    *age = if score < STILL_SCORE {
+                        age.saturating_add(1)
+                    } else {
+                        0
+                    };
+                }
+            }
+        }
+        for row in 0..h {
+            self.still_prev[row * w..][..w].copy_from_slice(y.row_span(row, 0, w));
         }
     }
 
@@ -3351,6 +3552,33 @@ pub const B_MIN_QP_OFFSET: u8 = 2;
 /// Below this camera speed (pixels per frame) content counts as static (see
 /// [`Encoder::static_camera`]).
 pub const STATIC_CAMERA_SPEED: f64 = 1.5;
+/// Frames a 16×16 cell must stay unchanged before a refresh frame refines it, and the most
+/// its sixteen 4×4 block sums may move in a frame, summed (1.2 per sample on average: camera
+/// noise on FourPeople and Kristen measures 0.5; 0.6 called half their background moving).
+const STILL_AGE: u16 = 4;
+const STILL_SCORE: i32 = 307;
+/// Refresh frames (§5.3, encoder-only), fitted on the long benchmark set's two talking heads
+/// and checked on two clips with cuts and motion. Every third P-frame is one (every second
+/// starves the moving parts, every fourth is slower to pay); its stripe aims at a qp this
+/// much finer than the normal frames' (8 to 12 measure alike, 16 and more lose) and starts
+/// this high.
+const REFRESH_PERIOD: u32 = 3;
+const REFRESH_QP_STEP: u8 = 10;
+const REFRESH_ROWS: f64 = 48.0;
+/// Only on a held shot (pixels per frame; a slow pan's still sky does not stay refined), with
+/// this share of the picture still (below it the moving parts cannot spare a frame in three)
+/// and this share of the stripe (else the next stripe is tried).
+const REFRESH_CAMERA_SPEED: f64 = 0.2;
+const REFRESH_PICTURE_SHARE: f64 = 0.65;
+const REFRESH_STRIPE_SHARE: f64 = 0.3;
+/// The normal frames' qp counts as settled when its fast running mean (1/3) is within this of
+/// the slow one (1/8): falling slower than about 0.15 qp a frame.
+const REFRESH_PLATEAU: f64 = 0.75;
+/// A frame whose bare prediction is this many dB (luma) under the last frame's reconstruction
+/// is not a refresh frame: its moving parts need their residual now. On the talking heads the
+/// median gap is 0.3–1.0 dB and one refresh slot in ten is over; a small bright object
+/// crossing a 192×128 test picture measures 1.5–4 dB, and refreshing there lost 0.4 dB.
+const REFRESH_MAX_LOSS: f64 = 1.5;
 /// Camera speed (pixels per frame) below which [`Encoder::encode_pair`] codes a step of 4 frames
 /// as one B-frame group: a camera that does not move at all (static talking heads measure 0;
 /// FPV footage passes 1 while the smoothed speed settles, where groups of 4 lose 3%).
@@ -3529,6 +3757,116 @@ pub fn probe_mesh(cfg: &EncoderConfig, frames: &[&Frame]) -> Result<u32> {
         cfg.mesh_log2
     })
 }
+
+/// The motion grid by trial (§10.5), after the probes: codes `frames` (the stream's first few)
+/// at a fixed qp with each grid of 8, 16 and 32 pixels and returns the one whose P-frames are
+/// cheapest at equal quality (their bytes, corrected for the PSNR 6:1:1 difference at
+/// [`TRIAL_DB_PER_DOUBLING`]), when it beats the configured grid by [`TRIAL_MARGIN`]. The qp
+/// is the stream's own, or under rate control the one where the configured grid's P-frames
+/// just fit the link's frame budget (the stream's own first frames are a ramp from a coarse
+/// intra frame, where every grid looks alike). `still`: a still camera, which may only get a
+/// finer grid. The probes' rules were fitted on a few clips and miss others: a 60 fps talking
+/// head under rate control wants 16 pixels where they hold 32, a crowd wants 8.
+pub fn probe_mesh_trial(cfg: &EncoderConfig, frames: &[&Frame], still: bool) -> Result<u32> {
+    if frames.len() < 3 {
+        return Ok(cfg.mesh_log2);
+    }
+    let fps = f64::from(cfg.fps_num) / f64::from(cfg.fps_den.max(1));
+    let budget = cfg
+        .rate_control
+        .as_ref()
+        .map(|rc| rc.bitrate as f64 / fps / 8.0);
+    let mut base = cfg.clone();
+    base.rate_control = None;
+    base.total_frames = None;
+    // Mean bytes and PSNR 6:1:1 of the P-frames.
+    let trial = |qp: u8, mesh: u32| -> Result<(f64, f64)> {
+        let mut c = base.clone();
+        (c.qp, c.mesh_log2) = (qp, mesh);
+        let mut enc = Encoder::new(c)?;
+        let mut out = Vec::new();
+        let (mut bytes, mut psnr, mut n) = (0.0, 0.0, 0.0);
+        for f in frames {
+            let before = out.len();
+            let stats = enc.encode_frame(f, &mut out)?;
+            if stats.inter {
+                let rec = enc.recon();
+                bytes += (out.len() - before) as f64;
+                psnr += (6.0 * crate::metrics::psnr_u8(&f.y, &rec.y)
+                    + crate::metrics::psnr_u8(&f.u, &rec.u)
+                    + crate::metrics::psnr_u8(&f.v, &rec.v))
+                    / 8.0;
+                n += 1.0;
+            }
+        }
+        Ok(if n > 0.0 {
+            (bytes / n, psnr / n)
+        } else {
+            (0.0, 0.0)
+        })
+    };
+    let qp = match budget {
+        None => cfg.qp,
+        Some(budget) => {
+            // A secant search on the configured grid's size curve (log2 bytes against qp; it
+            // halves about every 7 qp on moving content and far slower on a still camera).
+            // Near enough is enough: the grids are compared at one qp, whatever it is.
+            let target = budget.log2();
+            let size = |qp: u8| -> Result<f64> { Ok(trial(qp, cfg.mesh_log2)?.0.max(1.0).log2()) };
+            let (mut q0, mut s0) = (44.0f64, size(44)?);
+            let mut q1 = (q0 + 7.0 * (s0 - target)).clamp(16.0, 96.0).round();
+            let mut qp = q1 as u8;
+            for _ in 0..3 {
+                if (q1 - q0).abs() < 0.5 {
+                    break;
+                }
+                let s1 = size(q1 as u8)?;
+                qp = q1 as u8;
+                if (s1 - target).abs() < 0.12 {
+                    break;
+                }
+                // Sizes fall as qp rises; a flat or rising pair says nothing about the slope.
+                let slope = ((s1 - s0) / (q1 - q0)).min(-0.02);
+                let next = (q1 + (target - s1) / slope).clamp(16.0, 96.0).round();
+                (q0, s0, q1) = (q1, s1, next);
+                qp = q1 as u8;
+            }
+            qp
+        }
+    };
+    let mut own = f64::INFINITY;
+    let mut best = (cfg.mesh_log2, f64::INFINITY);
+    for mesh in [3u32, 4, 5] {
+        // On a still camera the first frames say little about the motion to come (a speaker
+        // who has not moved yet): the trial may refine the grid there, never coarsen it.
+        if !MESH_LOG2.contains(&mesh) || (still && mesh > cfg.mesh_log2) {
+            continue;
+        }
+        let (bytes, psnr) = trial(qp, mesh)?;
+        if bytes <= 0.0 {
+            continue;
+        }
+        let score = bytes.log2() - psnr / TRIAL_DB_PER_DOUBLING;
+        if mesh == cfg.mesh_log2 {
+            own = score;
+        }
+        if score < best.1 {
+            best = (mesh, score);
+        }
+    }
+    Ok(if best.1 < own - TRIAL_MARGIN {
+        best.0
+    } else {
+        cfg.mesh_log2
+    })
+}
+
+/// What a doubling of the P-frames' bytes buys in PSNR 6:1:1, for [`probe_mesh_trial`]
+/// (2–3 dB on the gate's clips at qp 40–48).
+const TRIAL_DB_PER_DOUBLING: f64 = 2.5;
+/// How far (in log2 of equal-quality bytes: 2%) another grid must beat the configured one in
+/// [`probe_mesh_trial`]: six frames cannot tell grids apart that are closer.
+const TRIAL_MARGIN: f64 = 0.03;
 
 /// [`probe_mesh`]'s weight of the field's gradient and its threshold (fitted to trial encodes
 /// of both grids, §10.4.1).

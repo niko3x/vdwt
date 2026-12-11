@@ -581,6 +581,99 @@ fn probe_mesh_picks_the_grid_or_half_of_it() {
 }
 
 #[test]
+fn the_mesh_trial_picks_a_grid_and_only_refines_a_still_camera() {
+    let frames = clip(176, 104, 6, None);
+    let refs: Vec<&Frame> = frames.iter().collect();
+    for rate in [None, Some(300_000)] {
+        let mut cfg = EncoderConfig::new(176, 104);
+        cfg.qp = 40;
+        cfg.rate_control = rate.map(vdwt::RateControl::new);
+        let log2 = vdwt::encoder::probe_mesh_trial(&cfg, &refs, false).unwrap();
+        assert!((3..=5).contains(&log2), "{rate:?}: {log2}");
+        let still = vdwt::encoder::probe_mesh_trial(&cfg, &refs, true).unwrap();
+        assert!((3..=cfg.mesh_log2).contains(&still), "{rate:?}: {still}");
+        // Too few frames to judge: the configured grid.
+        let two = vdwt::encoder::probe_mesh_trial(&cfg, &refs[..2], false).unwrap();
+        assert_eq!(two, cfg.mesh_log2);
+    }
+}
+
+/// A held shot: a fixed textured background with sensor noise, and a small object crossing it.
+fn held_shot(w: usize, h: usize, n: usize) -> Vec<Frame> {
+    let background = frame(w, h, 5, 0);
+    (0..n)
+        .map(|t| {
+            let mut rng = SplitMix64::new(977 + t as u64);
+            let mut f = background.clone();
+            for (c, plane) in f.planes_mut().into_iter().enumerate() {
+                let s = if c == 0 { 1 } else { 2 };
+                let (ox, oy) = ((20 + t) / s, 40 / s);
+                for y in 0..plane.height() {
+                    for (x, v) in plane.row_mut(y).iter_mut().enumerate() {
+                        let object = x >= ox && x < ox + 24 / s && y >= oy && y < oy + 16 / s;
+                        let base = if object {
+                            i32::from(*v) + 30
+                        } else {
+                            i32::from(*v)
+                        };
+                        *v = (base + rng.range_i32(-1, 1)).clamp(0, 255) as u8;
+                    }
+                }
+            }
+            f
+        })
+        .collect()
+}
+
+#[test]
+fn refresh_frames_refine_a_held_shot_and_decode_exactly() {
+    let (w, h) = (192, 128);
+    let frames = held_shot(w, h, 160);
+    let run = |refresh: bool| {
+        let mut cfg = EncoderConfig::new(w, h);
+        (cfg.fps_num, cfg.fps_den) = (10, 1);
+        cfg.rate_control = Some(vdwt::RateControl::new(20_000));
+        cfg.refresh = refresh;
+        let mut enc = Encoder::new(cfg).unwrap();
+        let mut stream = Vec::new();
+        enc.sequence_header().write(&mut stream);
+        let (mut recons, mut inter, mut refreshed, mut sse) = (Vec::new(), Vec::new(), 0, 0u64);
+        for f in &frames {
+            let stats = enc.encode_frame(f, &mut stream).unwrap();
+            refreshed += usize::from(stats.refresh);
+            recons.push(enc.recon().clone());
+            inter.push(stats.inter);
+            for (a, b) in f.y.rows().zip(enc.recon().y.rows()) {
+                sse += a
+                    .iter()
+                    .zip(b)
+                    .map(|(&p, &q)| u64::from(p.abs_diff(q)).pow(2))
+                    .sum::<u64>();
+            }
+        }
+        let e = Encoded {
+            stream,
+            recons,
+            inter,
+        };
+        assert_decodes(&e, &format!("refresh {refresh}"));
+        (refreshed, sse, e.stream.len())
+    };
+    let (none, plain_sse, plain_len) = run(false);
+    assert_eq!(none, 0);
+    let (refreshed, sse, len) = run(true);
+    // After the first second and once the qp has settled, at most every third frame. (Over
+    // the first 70 frames alone the stripes have not paid back yet.)
+    assert!((3..=60).contains(&refreshed), "{refreshed} refresh frames");
+    // The same link, a better picture.
+    assert!(
+        len <= plain_len + plain_len / 50,
+        "{len} against {plain_len} bytes"
+    );
+    assert!(sse < plain_sse, "squared error {sse} against {plain_sse}");
+}
+
+#[test]
 fn b_frames_need_their_kept_reference_and_never_panic() {
     let frames = clip(96, 64, 7, None);
     let mut cfg = EncoderConfig::new(96, 64);
@@ -727,4 +820,3 @@ fn context_simulator_baseline_matches_the_coded_sizes() {
     // Sections also hold the global model and a selector bit, which the tree trace omits.
     assert!(motion <= sections as f64 && motion > 0.5 * sections as f64, "{motion} {sections}");
 }
-

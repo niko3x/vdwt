@@ -150,6 +150,10 @@ MOTION OPTIONS:
     --realtime                      cheapest search; no loop filter under rate control, for
                                     small CPUs (under 1% more bits, 0.05–0.1 dB at fixed qp)
     --no-loop-filter                no in-loop Wiener filter
+    --no-refresh                    no refresh frames (--bitrate on a held, mostly still shot:
+                                    every third P-frame refines one stripe of the background)
+    --no-mesh-trial                 --mesh auto without the trial encodes of the first frames
+                                    (medium and up; they take about as long as 30 frames)
     --no-guide                      flat texture guide, skip the prediction DWT (static and
                                     low-motion content; up to 0.9 dB on detailed motion)
     --wavelet 97                    97 (lifted 9/7) or 53 (5/3; lossless always uses it)
@@ -157,13 +161,15 @@ MOTION OPTIONS:
 ";
 
 /// Options that take no value.
-const FLAGS: [&str; 14] = [
+const FLAGS: [&str; 16] = [
     "lossless",
     "no-parent",
     "no-ll-pred",
     "intra-only",
     "global-only",
     "no-loop-filter",
+    "no-refresh",
+    "no-mesh-trial",
     "no-guide",
     "realtime",
     "verbose",
@@ -805,6 +811,8 @@ struct CodecOptions {
     adaptive: bool,
     realtime: bool,
     loop_filter: bool,
+    refresh: bool,
+    mesh_trial: bool,
     wavelet: Wavelet,
     no_guide: bool,
 }
@@ -908,6 +916,8 @@ impl CodecOptions {
             adaptive: ultra,
             realtime: args.flag("realtime"),
             loop_filter: !args.flag("no-loop-filter"),
+            refresh: !args.flag("no-refresh"),
+            mesh_trial: !args.flag("no-mesh-trial"),
             no_guide: args.flag("no-guide"),
             wavelet: match args.string("wavelet").as_deref() {
                 None | Some("97") => Wavelet::Lifted97,
@@ -967,6 +977,23 @@ impl CodecOptions {
                 }
                 Some(m) => cfg.mesh_log2 = m,
                 None => {}
+            }
+            // Then trial encodes of the frames at hand, which may overrule the probes' grid
+            // (from medium up, as the adaptive probe: they take about as long as 30 frames).
+            // Not on a still camera in the ultraheavy tier at a fixed qp: that stream is coded
+            // in B-frame groups of 4, which the trials' P-frames misjudge (FourPeople and
+            // old_town_cross got a finer grid and 3–4% more bits; trials coded in groups
+            // judged worse still).
+            let groups_of_4 = self.adaptive && cfg.rate_control.is_none() && static_mesh.is_some();
+            if frames.len() > 2
+                && cfg.effort >= 1
+                && !cfg.realtime
+                && self.mesh_trial
+                && !groups_of_4
+            {
+                let all: Vec<&Frame> = frames.iter().collect();
+                cfg.mesh_log2 = vdwt::encoder::probe_mesh_trial(&cfg, &all, static_mesh.is_some())
+                    .map_err(|e| e.to_string())?;
             }
         }
         Ok(cfg)
@@ -1034,6 +1061,7 @@ impl CodecOptions {
         // it saves time but costs 0.2 dB on simple content and up to 0.9 dB on detailed or
         // moving content, so it is a per-sequence choice rather than a tier default.
         cfg.loop_filter = self.loop_filter;
+        cfg.refresh = self.refresh;
         cfg.guide = !self.no_guide;
         cfg.wavelet = self.wavelet;
         cfg
