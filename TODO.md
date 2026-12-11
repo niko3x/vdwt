@@ -246,10 +246,16 @@ and quadtree pruning (O9).
   realtime mode, −3.9 / −3.3% at ultraheavy; medium is now −3.2 / −4.0% against x265. Open: more
   still-camera clips for the refresh trigger, the Pi cost of the stillness pass, and a trigger
   for the start-up ramp that measures what the moving parts cost.
-- Measured 2026-12-11 and not built: wavelet packets on the finest luma detail bands of P-frames
-  (−3.6% PSNR under CBR, VMAF flat; a format change that needs B-frames, chroma, intra, trained
-  contexts and SIMD), and no rounding ramp below qp 36 where the content is clean (−3 to −14% at
-  qp 22–34, +1 to +3% on textured clips).
+- Done 2026-12-12, not committed yet: wavelet packets on the finest luma bands (DESIGN.md §4.5,
+  VERSION 13, `bench/gate/packets-2026-12-12.md`): P- and B-frames split HL1, LH1 and HH1 once
+  or twice more by a Haar step, split bands at qp + 1. Long set CBR −2.5 / −0.6% at medium and
+  −2.7 / −1.3% at ultraheavy; medium is now −5.5 / −4.8% against x265. Open: the realtime tier
+  (still VERSION 12); a split choice that sees edges (intra
+  and refresh frames are left unsplit because splits there cost the talking heads VMAF, and
+  old_town_cross would gain 1–2% from intra splits); the offset per frame instead of the
+  constant 1.
+- Measured 2026-12-11 and not built: no rounding ramp below qp 36 where the content is clean
+  (−3 to −14% at qp 22–34, +1 to +3% on textured clips).
 - Delay accounting: the cap counts banked credit, so a link that cannot bank idle time sees
   1.7–2.5 frames of queue at the 1.5 limit (3.1–3.8 at ultraheavy's 3). Price a credit-free cap.
 - The SVT-AV1 reference line ignores its buffer in low-delay CBR (tens of frames of queue). A

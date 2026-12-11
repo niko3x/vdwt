@@ -56,6 +56,7 @@ Offline tools for deciding what to build before building it:
 | `1593431_long.json` | VDWT at 1593431 on the long set, realtime, medium and ultraheavy |
 | `ref_x265_long.json`, `ref_svtav1_long.json` | the references on the long set, with `delay` |
 | `c0753f9_long.json`, `c0753f9.json` | VDWT at c0753f9 (refresh frames, the motion grid by trial) on the long set (realtime, medium, ultraheavy) and the 120-frame set (medium, ultraheavy); see `encoder-2026-12-11.md` |
+| `packets_long.json`, `packets.json` | VDWT with wavelet packets (VERSION 13) on the long set and the 120-frame set, medium and ultraheavy (realtime is unchanged and not rerun); the decode times in these two files were taken on a busy machine, see `packets-2026-12-12.md` for the timed runs |
 | `th_lam2.json`, `th_lam4.json`, `th_mesh64.json` | talking heads (long, medium) with motion λ ×2, ×4 and a 64-px grid: all worse |
 
 `ref_x265.json` and `ref_svtav1.json` were re-run on 2026-11-22 to record `delay`: x265 holds
