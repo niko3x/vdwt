@@ -241,6 +241,17 @@ and quadtree pruning (O9).
   gate v2, `vdwt ctx-sim`, `tools/pred_oracle.py`. Context, brightness and second-hypothesis
   ideas are out; temporal layers were built and failed the gate. Next: a block-free motion-model
   oracle with its side information priced.
+- Done 2026-12-11: refresh frames and the motion grid by trial encodes, both encoder-only
+  (`bench/gate/encoder-2026-12-11.md`): long set CBR −7.5 / −6.3% at medium, −6.2 / −3.3% in
+  realtime mode, −3.9 / −3.3% at ultraheavy; medium is now −3.2 / −4.0% against x265. Open: more
+  still-camera clips for the refresh trigger, the Pi cost of the stillness pass, and a trigger
+  for the start-up ramp that measures what the moving parts cost.
+- Measured 2026-12-11 and not built: wavelet packets on the finest luma detail bands of P-frames
+  (−3.6% PSNR under CBR, VMAF flat; a format change that needs B-frames, chroma, intra, trained
+  contexts and SIMD), and no rounding ramp below qp 36 where the content is clean (−3 to −14% at
+  qp 22–34, +1 to +3% on textured clips).
+- Delay accounting: the cap counts banked credit, so a link that cannot bank idle time sees
+  1.7–2.5 frames of queue at the 1.5 limit (3.1–3.8 at ultraheavy's 3). Price a credit-free cap.
 - The SVT-AV1 reference line ignores its buffer in low-delay CBR (tens of frames of queue). A
   latency-honest AV1 line needs another encoder setting or an external check; until then compare
   with the `delay` column beside it.

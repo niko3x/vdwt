@@ -55,6 +55,7 @@ Offline tools for deciding what to build before building it:
 | `ref_x265qp.json` | x265 as above at fixed QP 22–37 (coaster, oldtown, aerial, kristen only) |
 | `1593431_long.json` | VDWT at 1593431 on the long set, realtime, medium and ultraheavy |
 | `ref_x265_long.json`, `ref_svtav1_long.json` | the references on the long set, with `delay` |
+| `c0753f9_long.json`, `c0753f9.json` | VDWT at c0753f9 (refresh frames, the motion grid by trial) on the long set (realtime, medium, ultraheavy) and the 120-frame set (medium, ultraheavy); see `encoder-2026-12-11.md` |
 | `th_lam2.json`, `th_lam4.json`, `th_mesh64.json` | talking heads (long, medium) with motion λ ×2, ×4 and a 64-px grid: all worse |
 
 `ref_x265.json` and `ref_svtav1.json` were re-run on 2026-11-22 to record `delay`: x265 holds
@@ -62,6 +63,14 @@ Offline tools for deciding what to build before building it:
 the long set. Read SVT-AV1's lead with that in mind. On the long set VDWT ultraheavy is −9.2% PSNR
 / −8.3% VMAF against x265 (medium +3.9 / +1.4%, realtime +24 / +7%). Details:
 `phase0-2026-11-22.md`.
+
+`c0753f9` (2026-12-11, two encoder-only changes: refresh frames on held shots and the motion
+grid by trial encodes) against `1593431` on the long set, CBR: medium −7.5 / −6.3%, realtime
+−6.2 / −3.3%, ultraheavy −3.9 / −3.3%. Against x265 that is medium −3.2 / −4.0%, ultraheavy
+−12.3 / −10.6% and realtime +18.0 / +4.3%; on the 120-frame set medium +7.4 / +6.0% and
+ultraheavy −4.6 / −3.0%. One cell is over the 1% limit (RollerCoaster, medium, fixed qp,
++1.2 / +1.6%). The transmit queue measured on a plain constant-rate link is 1.7–2.5 frames at
+the 1.5 limit, not "≤ 1.5": the cap counts banked credit. Details: `encoder-2026-12-11.md`.
 
 `49c379e` against `592f920` (BD-rate, PSNR / VMAF; 11 clips): medium CBR −1.66 / −1.84%,
 medium qp −1.61 / −1.81%, ultraheavy CBR −1.20 / −1.27%, ultraheavy qp −1.21 / −1.38%.
